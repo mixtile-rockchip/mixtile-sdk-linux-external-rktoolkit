@@ -20,6 +20,9 @@ sample_vendor_lib:
 minimad:
 	$(CC) -c $(PROJECT_DIR)/minimad.c
 	$(CC) -o $(PROJECT_DIR)/minimad $(PROJECT_DIR)/minimad.o -lmad
+vuart_console:
+	$(CC) -c $(PROJECT_DIR)/vuart_console.c
+	$(CC) -o $(PROJECT_DIR)/vuart_console $(PROJECT_DIR)/vuart_console.o -lpthread
 
 clean:
 	rm -rf $(PROJECT_DIR)/io \
@@ -27,13 +30,15 @@ clean:
 	$(PROJECT_DIR)/vendor_storage \
 	$(PROJECT_DIR)/sample_vendor_lib \
 	$(PROJECT_DIR)/minimad \
+	$(PROJECT_DIR)/vuart_console \
 	$(PROJECT_DIR)/io.o \
 	$(PROJECT_DIR)/libvendor_storage.o \
 	$(PROJECT_DIR)/sample_vendor_lib.o \
 	$(PROJECT_DIR)/update.o \
 	$(PROJECT_DIR)/update_recv.o \
 	$(PROJECT_DIR)/vendor_storage.o \
-	$(PROJECT_DIR)/minimad.o
+	$(PROJECT_DIR)/minimad.o \
+	$(PROJECT_DIR)/vuart_console.o
 
 install:
 	mkdir -p $(DESTDIR)/usr/bin
@@ -42,4 +47,4 @@ install:
 	install -D -m 755 $(PROJECT_DIR)/vendor_storage $(DESTDIR)/usr/bin/
 	install -D -m 755 $(PROJECT_DIR)/sample_vendor_lib $(DESTDIR)/usr/bin/
 	install -D -m 755 $(PROJECT_DIR)/minimad $(DESTDIR)/usr/bin/
-
+	install -D -m 755 $(PROJECT_DIR)/vuart_console $(DESTDIR)/usr/bin/
