@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <signal.h>
+#include <time.h>
 
 #define VENDOR_ID                        0x1d87
 
@@ -62,7 +63,18 @@ struct vuart_context {
     int raw_mode;                         /* Terminal raw mode flag */
     __attribute__((aligned(sizeof(uint32_t)))) char input_buffer[VUART_BUFFER_SIZE]; /* Input line buffer */
     int buffer_pos;                       /* Current position in buffer */
+
+    /* Oneshot mode support */
+    int is_oneshot;
+    int debug_enabled;
+    int command_sent;
+    struct timespec last_rx_time;
+    char oneshot_cmd[VUART_BUFFER_SIZE];
 };
+
+#define VUART_DEBUG(fmt, ...) \
+    do { if (g_ctx.debug_enabled) printf(fmt, ##__VA_ARGS__); } while (0)
+
 
 /* Global context */
 static struct vuart_context g_ctx;
@@ -224,8 +236,32 @@ static void *rx_polling_thread(void *arg)
             safe_memcpy(dst, src, len);
             /* Print received byte */
             len = g_ctx.shm->slave_to_master_len;
-            for (int i = 0; i < len; i++)
+            for (int i = 0; i < len; i++) {
                 putchar(szBuf[i]);
+
+                if (g_ctx.is_oneshot && g_ctx.command_sent) {
+                    /* Update timestamp for timeout detection */
+                    clock_gettime(CLOCK_MONOTONIC, &g_ctx.last_rx_time);
+
+                    /* Simple state machine to match "msh >" prompt */
+                    static int match_idx = 0;
+                    const char *prompt = "msh >";
+                    if (szBuf[i] == prompt[match_idx]) {
+                        match_idx++;
+                        if (prompt[match_idx] == '\0') {
+                            VUART_DEBUG("\n[DEBUG] Found prompt '%s', signaling exit...\n", prompt);
+                            g_ctx.running = 0; /* Found prompt, signal exit */
+                        }
+                    } else {
+                        /* Reset if no match, check if current char is the start of prompt */
+                        if (szBuf[i] == prompt[0]) {
+                            match_idx = 1;
+                        } else {
+                            match_idx = 0;
+                        }
+                    }
+                }
+            }
             /* Clear flag to acknowledge receipt */
             g_ctx.shm->slave_to_master_len = 0;
             g_ctx.shm->slave_to_master_flag = 0;
@@ -335,7 +371,7 @@ static void process_input_char(unsigned char c)
 static void cleanup_and_exit(int status)
 {
     /* Stop the polling thread */
-    if (g_ctx.running) {
+    if (g_ctx.running || g_ctx.is_oneshot) {
         g_ctx.running = 0;
         g_ctx.shm->master_rx_enabled = 0;
         pthread_join(g_ctx.rx_thread, NULL);
@@ -344,17 +380,25 @@ static void cleanup_and_exit(int status)
     /* Restore terminal settings */
     restore_terminal_settings();
 
-    close(g_ctx.memfd);
+    if (g_ctx.memfd >= 0)
+        close(g_ctx.memfd);
 
-    printf("VUART Master application terminated\r\n");
+    if (!g_ctx.is_oneshot)
+        printf("VUART Master application terminated\r\n");
     exit(status);
 }
 
 static int vuart_main(uint32_t addr)
 {
-    /* Initialize context */
-    memset(&g_ctx, 0, sizeof(g_ctx));
+    /* Initialize context - Preserve fields set in parse_variable */
     g_ctx.running = 1;
+    g_ctx.memfd = -1;
+    g_ctx.buffer_pos = 0;
+    g_ctx.command_sent = 0;
+
+    if (g_ctx.is_oneshot) {
+        VUART_DEBUG("[DEBUG] Oneshot mode: sending command '%s'\n", g_ctx.oneshot_cmd);
+    }
 
     /* Setup signal handlers for clean exit */
     signal(SIGINT, signal_handler);
@@ -367,9 +411,11 @@ static int vuart_main(uint32_t addr)
     }
 
     /* Setup terminal for raw input */
-    if (setup_terminal_raw_mode() != 0) {
-        perror("Failed to setup terminal\r\n");
-        cleanup_and_exit(1);
+    if (!g_ctx.is_oneshot) {
+        if (setup_terminal_raw_mode() != 0) {
+            perror("Failed to setup terminal\r\n");
+            cleanup_and_exit(1);
+        }
     }
 
     /* Start RX polling thread */
@@ -378,22 +424,50 @@ static int vuart_main(uint32_t addr)
         cleanup_and_exit(1);
     }
 
-    printf("VUART Master (Version 0x%x) started\r\n", SHM_VUART_DRV_VERSION);
-    printf("Line buffered mode: Input will be sent to Slave on newline\r\n");
-    printf("Press Ctrl+X to exit\r\n");
+    if (!g_ctx.is_oneshot) {
+        printf("VUART Master (Version 0x%x) started\r\n", SHM_VUART_DRV_VERSION);
+        printf("Line buffered mode: Input will be sent to Slave on newline\r\n");
+        printf("Press Ctrl+X to exit\r\n");
 
-    /* Main loop for user input */
-    unsigned char byte;
-    while (g_ctx.running) {
-        /* Read a character from stdin */
-        int n = read(STDIN_FILENO, &byte, 1);
-        if (n > 0) {
-            /* Process the input character */
-            process_input_char(byte);
-        } else if (n < 0 && errno != EINTR) {
-            perror("Error reading from stdin\r\n");
-            break;
+        /* Main loop for user input */
+        unsigned char byte;
+        while (g_ctx.running) {
+            /* Read a character from stdin */
+            int n = read(STDIN_FILENO, &byte, 1);
+            if (n > 0) {
+                /* Process the input character */
+                process_input_char(byte);
+            } else if (n < 0 && errno != EINTR) {
+                perror("Error reading from stdin\r\n");
+                break;
+            }
         }
+    } else {
+        /* Oneshot mode: send command and wait */
+        int cmd_len = strlen(g_ctx.oneshot_cmd);
+        if (cmd_len > 0 && g_ctx.oneshot_cmd[cmd_len - 1] != '\n' && g_ctx.oneshot_cmd[cmd_len - 1] != '\r') {
+            strcat(g_ctx.oneshot_cmd, "\n");
+            cmd_len++;
+        }
+
+        /* Initial timestamp */
+        clock_gettime(CLOCK_MONOTONIC, &g_ctx.last_rx_time);
+        send_string_to_slave(g_ctx.oneshot_cmd, cmd_len);
+        g_ctx.command_sent = 1;
+
+        /* Wait loop for prompt or timeout */
+        while (g_ctx.running) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            double elapsed = (now.tv_sec - g_ctx.last_rx_time.tv_sec) +
+                             (now.tv_nsec - g_ctx.last_rx_time.tv_nsec) / 1e9;
+            if (elapsed > 0.8) { /* Extend to 800ms timeout for stability */
+                VUART_DEBUG("\n[DEBUG] Oneshot timeout reached.\n");
+                break;
+            }
+            usleep(10000); /* 10ms */
+        }
+        fflush(stdout);
     }
 
     /* Clean up and exit */
@@ -404,10 +478,13 @@ static int vuart_main(uint32_t addr)
 static void usage(void)
 {
     printf("VUART Shared Memory Communication Tool\n");
-    printf("Usage: vuart_console <physical_address>\n");
+    printf("Usage: vuart_console <physical_address> [command] [--debug]\n");
     printf("\n");
     printf("Arguments:\n");
     printf("  <physical_address>  Physical address of the VUART shared memory region (hexadecimal)\n");
+    printf("  [command]           Optional: Command to run on the Slave. If provided, tool will run\n");
+    printf("                      the command, print output, and exit (oneshot mode).\n");
+    printf("  --debug             Optional: Enable debug prints.\n");
     printf("\n");
     printf("Description:\n");
     printf("  This tool establishes a virtual UART communication channel using shared memory.\n");
@@ -415,46 +492,62 @@ static void usage(void)
     printf("  between the Master and Slave.\n");
     printf("\n");
     printf("Example:\n");
-    printf("  vuart_console 0x47c00000\n");
+    printf("  Interactive mode: vuart_console 0x47c00000\n");
+    printf("  Oneshot mode:     vuart_console 0x47c00000 \"ls /\"\n");
     printf("\n");
 }
 
 static int parse_variable(int argc, char *argv[], uint32_t *addr)
 {
-    /* Check if help is requested */
-    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
-        usage();
-        return 1;
+    int pos_argc = 0;
+    char *pos_argv[3];
+
+    /* Check for help and debug flags */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage();
+            return 1;
+        }
+        if (strcmp(argv[i], "--debug") == 0) {
+            g_ctx.debug_enabled = 1;
+        } else {
+            if (pos_argc < 3) {
+                pos_argv[pos_argc++] = (char *)argv[i];
+            }
+        }
     }
 
-    /* Parse address if provided */
-    if (argc >= 2) {
-        /* Check if address starts with 0x for hexadecimal */
-        if (strncmp(argv[1], "0x", 2) == 0 || strncmp(argv[1], "0X", 2) == 0) {
-            /* Parse hexadecimal address */
-            if (sscanf(argv[1], "%x", addr) != 1) {
-                fprintf(stderr, "Error: Invalid hexadecimal address format: %s\n", argv[1]);
+    /* Parse positional arguments */
+    if (pos_argc >= 1) {
+        /* Parse hexadecimal or decimal address */
+        if (strncmp(pos_argv[0], "0x", 2) == 0 || strncmp(pos_argv[0], "0X", 2) == 0) {
+            if (sscanf(pos_argv[0], "%x", addr) != 1) {
+                fprintf(stderr, "Error: Invalid hexadecimal address format: %s\n", pos_argv[0]);
                 usage();
                 return -1;
             }
         } else {
-            /* Parse decimal address */
-            if (sscanf(argv[1], "%u", addr) != 1) {
-                fprintf(stderr, "Error: Invalid address format: %s\n", argv[1]);
+            if (sscanf(pos_argv[0], "%u", addr) != 1) {
+                fprintf(stderr, "Error: Invalid address format: %s\n", pos_argv[0]);
                 usage();
                 return -1;
             }
         }
 
-        /* Check for too many arguments */
-        if (argc > 2) {
-            fprintf(stderr, "Error: Too many arguments\n");
+        /* Check for optional command */
+        if (pos_argc == 2) {
+            g_ctx.is_oneshot = 1;
+            strncpy(g_ctx.oneshot_cmd, pos_argv[1], VUART_BUFFER_SIZE - 2);
+            g_ctx.oneshot_cmd[VUART_BUFFER_SIZE - 2] = '\0';
+        }
+
+        if (pos_argc > 2) {
+            fprintf(stderr, "Error: Too many positional arguments\n");
             usage();
             return -1;
         }
     } else {
-        /* No address provided, use default */
-        printf("No address specified");
+        printf("No address specified\n");
         usage();
         return -1;
     }
