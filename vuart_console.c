@@ -31,8 +31,8 @@
 #define VENDOR_ID                        0x1d87
 
 /* Driver version info */
-#define VUART_MAJIC_NUMBER          0x524B5655
-#define VUART_DRV_VERSION           0x10000000
+#define SHM_VUART_MAGIC_NUMBER      0x524B5655
+#define SHM_VUART_DRV_VERSION       0x10000000
 
 /* Small buffer size for simplified design */
 #define VUART_BUFFER_SIZE                256
@@ -41,13 +41,13 @@
 struct vuart_shm {
     volatile uint32_t  magic;                                              /* Magic number for validation */
     volatile uint32_t  version;                                            /* Version number */
-    volatile uint32_t  rc_to_ep_flag;                                      /* RC to EP ready flag */
-    volatile uint32_t  ep_to_rc_flag;                                      /* EP to RC ready flag */
-    volatile uint32_t  rc_to_ep_len;                                       /* RC to EP data length */
-    volatile uint32_t  ep_to_rc_len;                                       /* EP to RC data length */
-    volatile uint32_t  rc_to_ep_buf[VUART_BUFFER_SIZE / sizeof(uint32_t)]; /* RC to EP data buffer */
-    volatile uint32_t  ep_to_rc_buf[VUART_BUFFER_SIZE / sizeof(uint32_t)]; /* EP to RC data buffer */
-    volatile uint32_t  rc_rx_enabled;                                      /* RC is ready to recieve data */
+    volatile uint32_t  master_to_slave_flag;                               /* Master to Slave ready flag */
+    volatile uint32_t  slave_to_master_flag;                               /* Slave to Master ready flag */
+    volatile uint32_t  master_to_slave_len;                                /* Master to Slave data length */
+    volatile uint32_t  slave_to_master_len;                                /* Slave to Master data length */
+    volatile uint32_t  master_to_slave_buf[VUART_BUFFER_SIZE / sizeof(uint32_t)]; /* Master to Slave data buffer */
+    volatile uint32_t  slave_to_master_buf[VUART_BUFFER_SIZE / sizeof(uint32_t)]; /* Slave to Master data buffer */
+    volatile uint32_t  master_rx_enabled;                                  /* Master is ready to recieve data */
 };
 
 /* Device context structure */
@@ -72,7 +72,7 @@ static int setup_vuart_device(uint32_t addr);
 static int setup_terminal_raw_mode(void);
 static void restore_terminal_settings(void);
 static void *rx_polling_thread(void *arg);
-static void send_string_to_ep(const char *str, size_t len);
+static void send_string_to_slave(const char *str, size_t len);
 static void process_input_char(unsigned char c);
 static void cleanup_and_exit(int status);
 
@@ -103,7 +103,7 @@ static int setup_vuart_device(uint32_t addr)
     g_ctx.shm = (struct vuart_shm *)(g_ctx.bar_addr);
 
     /* 校验magic和版本号 */
-    if (g_ctx.shm->magic != VUART_MAJIC_NUMBER || g_ctx.shm->version != VUART_DRV_VERSION) {
+    if (g_ctx.shm->magic != SHM_VUART_MAGIC_NUMBER || g_ctx.shm->version != SHM_VUART_DRV_VERSION) {
         printf("magic=%x or version=%x error, addr=0x%x\n", g_ctx.shm->magic, g_ctx.shm->version, addr);
         return -1;
     }
@@ -203,7 +203,7 @@ static void safe_memcpy(void* dest, volatile const void* src, uint64_t size)
     }
 }
 
-/* Thread to poll for incoming data from EP */
+/* Thread to poll for incoming data from Slave */
 static void *rx_polling_thread(void *arg)
 {
     uint32_t len;
@@ -211,28 +211,28 @@ static void *rx_polling_thread(void *arg)
     uint32_t *src, *dst;
 
     printf("RX polling thread started\r\n");
-    g_ctx.shm->rc_rx_enabled = 1;
+    g_ctx.shm->master_rx_enabled = 1;
     while (g_ctx.running) {
-        /* Check if there's data from EP */
-        if (g_ctx.shm->ep_to_rc_flag) {
+        /* Check if there's data from Slave */
+        if (g_ctx.shm->slave_to_master_flag) {
             /* Round up to 4 bytes */
-            len = g_ctx.shm->ep_to_rc_len;
+            len = g_ctx.shm->slave_to_master_len;
 
             /* Copy data from shared memory to local buffer */
-            src = (uint32_t *)g_ctx.shm->ep_to_rc_buf;
+            src = (uint32_t *)g_ctx.shm->slave_to_master_buf;
             dst = (uint32_t *)szBuf;
             safe_memcpy(dst, src, len);
             /* Print received byte */
-            len = g_ctx.shm->ep_to_rc_len;
+            len = g_ctx.shm->slave_to_master_len;
             for (int i = 0; i < len; i++)
                 putchar(szBuf[i]);
             /* Clear flag to acknowledge receipt */
-            g_ctx.shm->ep_to_rc_len = 0;
-            g_ctx.shm->ep_to_rc_flag = 0;
+            g_ctx.shm->slave_to_master_len = 0;
+            g_ctx.shm->slave_to_master_flag = 0;
         }
 
         /* Short delay to avoid CPU hogging */
-        if (!g_ctx.shm->ep_to_rc_flag) {
+        if (!g_ctx.shm->slave_to_master_flag) {
             fflush(stdout);
             usleep(10000); /* 10ms */
         }
@@ -242,8 +242,8 @@ static void *rx_polling_thread(void *arg)
     return NULL;
 }
 
-/* Send a string to the EP */
-static void send_string_to_ep(const char *str, size_t len)
+/* Send a string to the Slave */
+static void send_string_to_slave(const char *str, size_t len)
 {
     int timeout = 1000; /* 10 seconds total timeout (1000 * 10ms) */
     uint32_t *src, *dst;
@@ -254,20 +254,20 @@ static void send_string_to_ep(const char *str, size_t len)
         return;
     }
 
-    /* Wait for the previous byte to be processed (rc_to_ep_flag cleared) */
-    while (g_ctx.shm->rc_to_ep_flag && --timeout > 0) {
+    /* Wait for the previous byte to be processed (master_to_slave_flag cleared) */
+    while (g_ctx.shm->master_to_slave_flag && --timeout > 0) {
         usleep(10000); /* 10ms */
     }
 
     if (timeout <= 0) {
-        /* Timeout waiting for EP to be ready */
-        perror("Timeout waiting for EP to be ready\r\n");
+        /* Timeout waiting for Slave to be ready */
+        perror("Timeout waiting for Slave to be ready\r\n");
         return;
     }
 
     /* Copy string to shared memory buffer */
     src = (uint32_t *)str;
-    dst = (uint32_t *)g_ctx.shm->rc_to_ep_buf;
+    dst = (uint32_t *)g_ctx.shm->master_to_slave_buf;
     for (int i = 0; i < len / sizeof(uint32_t); i++)
         dst[i] = src[i];
     if (len % sizeof(uint32_t) != 0) {
@@ -278,8 +278,8 @@ static void send_string_to_ep(const char *str, size_t len)
     }
 
     /* Set flag to indicate data is ready to be sent */
-    g_ctx.shm->rc_to_ep_len = len;
-    g_ctx.shm->rc_to_ep_flag = 1;
+    g_ctx.shm->master_to_slave_len = len;
+    g_ctx.shm->master_to_slave_flag = 1;
 }
 
 /* Process an input character - buffer until newline */
@@ -293,7 +293,7 @@ static void process_input_char(unsigned char c)
     if (c == 24) { /* Ctrl+X - exit */
         printf("\r\nCtrl+X pressed, exiting...\r\n");
         g_ctx.running = 0;
-        g_ctx.shm->rc_rx_enabled = 0;
+        g_ctx.shm->master_rx_enabled = 0;
         return;
     }
 
@@ -315,7 +315,7 @@ static void process_input_char(unsigned char c)
         g_ctx.input_buffer[g_ctx.buffer_pos++] = c;
     }
 
-    /* If newline or buffer full, send to EP */
+    /* If newline or buffer full, send to Slave */
     if (c == '\n' || c == '\r' || g_ctx.buffer_pos >= VUART_BUFFER_SIZE - 1) {
         /* Ensure newline at end */
         if (g_ctx.buffer_pos > 0 && g_ctx.input_buffer[g_ctx.buffer_pos - 1] != '\n' &&
@@ -323,8 +323,8 @@ static void process_input_char(unsigned char c)
             g_ctx.input_buffer[g_ctx.buffer_pos++] = '\n';
         }
 
-        /* Send buffer to EP */
-        send_string_to_ep(g_ctx.input_buffer, g_ctx.buffer_pos);
+        /* Send buffer to Slave */
+        send_string_to_slave(g_ctx.input_buffer, g_ctx.buffer_pos);
 
         /* Reset buffer */
         g_ctx.buffer_pos = 0;
@@ -337,7 +337,7 @@ static void cleanup_and_exit(int status)
     /* Stop the polling thread */
     if (g_ctx.running) {
         g_ctx.running = 0;
-        g_ctx.shm->rc_rx_enabled = 0;
+        g_ctx.shm->master_rx_enabled = 0;
         pthread_join(g_ctx.rx_thread, NULL);
     }
 
@@ -346,7 +346,7 @@ static void cleanup_and_exit(int status)
 
     close(g_ctx.memfd);
 
-    printf("VUART RC application terminated\r\n");
+    printf("VUART Master application terminated\r\n");
     exit(status);
 }
 
@@ -378,8 +378,8 @@ static int vuart_main(uint32_t addr)
         cleanup_and_exit(1);
     }
 
-    printf("VUART RC (Version 0x%x) started\r\n", VUART_DRV_VERSION);
-    printf("Line buffered mode: Input will be sent to EP on newline\r\n");
+    printf("VUART Master (Version 0x%x) started\r\n", SHM_VUART_DRV_VERSION);
+    printf("Line buffered mode: Input will be sent to Slave on newline\r\n");
     printf("Press Ctrl+X to exit\r\n");
 
     /* Main loop for user input */
@@ -412,7 +412,7 @@ static void usage(void)
     printf("Description:\n");
     printf("  This tool establishes a virtual UART communication channel using shared memory.\n");
     printf("  It maps the specified physical address and provides bidirectional communication\n");
-    printf("  between the RC and EP.\n");
+    printf("  between the Master and Slave.\n");
     printf("\n");
     printf("Example:\n");
     printf("  vuart_console 0x47c00000\n");
